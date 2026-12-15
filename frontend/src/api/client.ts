@@ -1,4 +1,18 @@
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
+export function resolveApiBaseUrl(
+  configuredValue: string | undefined = import.meta.env.VITE_API_BASE_URL,
+  isDev: boolean = import.meta.env.DEV
+): string {
+  if (configuredValue !== undefined) {
+    const trimmed = configuredValue.trim().replace(/\/+$/, "");
+    if (trimmed === "/api") {
+      return "";
+    }
+    return trimmed;
+  }
+  return isDev ? "http://127.0.0.1:8000" : "";
+}
+
+const API_BASE_URL = resolveApiBaseUrl();
 
 export class ApiError extends Error {
   status: number;
@@ -12,8 +26,16 @@ export class ApiError extends Error {
   }
 }
 
-export function apiUrl(path: string): string {
-  return `${API_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
+export function apiUrl(path: string, baseUrl: string = API_BASE_URL): string {
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  const normalizedBase = baseUrl.trim().replace(/\/+$/, "");
+  if (!normalizedBase) {
+    return normalizedPath;
+  }
+  if (normalizedBase.endsWith("/api") && normalizedPath.startsWith("/api/")) {
+    return `${normalizedBase}${normalizedPath.slice(4)}`;
+  }
+  return `${normalizedBase}${normalizedPath}`;
 }
 
 export async function apiGet<T>(path: string, sessionId?: string): Promise<T> {

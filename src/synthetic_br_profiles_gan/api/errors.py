@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
+from synthetic_br_profiles_gan.api.jobs import GenerationCapacityError
 from synthetic_br_profiles_gan.exceptions import (
     ConfigurationError,
     ModelBackendUnavailable,
@@ -37,6 +38,10 @@ def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(SyntheticModelError)
     async def synthetic_model_error_handler(request: Request, exc: SyntheticModelError) -> JSONResponse:
         return _error_response(status.HTTP_422_UNPROCESSABLE_ENTITY, "synthetic_model_error", str(exc))
+
+    @app.exception_handler(GenerationCapacityError)
+    async def generation_capacity_error_handler(request: Request, exc: GenerationCapacityError) -> JSONResponse:
+        return _error_response(status.HTTP_429_TOO_MANY_REQUESTS, "generation_capacity_exceeded", str(exc))
 
     @app.exception_handler(PipelineError)
     async def pipeline_error_handler(request: Request, exc: PipelineError) -> JSONResponse:

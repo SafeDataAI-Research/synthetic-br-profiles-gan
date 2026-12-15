@@ -1,0 +1,65 @@
+# Controle de versão e metadados locais
+.git
+.github
+.gitignore
+.agents
+skills-lock.json
+
+# Ambientes virtuais e caches Python
+.venv
+venv
+env
+ENV
+__pycache__
+**/__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+*.egg-info
+build
+dist
+
+# Frontend build e node_modules locais (reconstruídos via npm ci)
+frontend/node_modules
+frontend/dist
+node_modules
+
+# Variáveis de ambiente e segredos locais
+.env
+.env.*
+!.env.example
+
+# Artefatos locais, datasets, modelos treinados e sessões
+artifacts/
+outputs/
+runs/
+data/outputs/
+checkpoints/
+models/checkpoints/
+*.parquet
+*.feather
+*.pkl
+*.pickle
+*.csv
+*.xlsx
+*.h5
+*.keras
+*.ckpt
+*.weights.h5
+
+# Testes, notebooks, logs e temporários
+tests/
+notebooks/
+docs/
+.streamlit/
+app/
+*.log
+*.tmp
+*.bak
+.tmp/
+.DS_Store
+Thumbs.db
