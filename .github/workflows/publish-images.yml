@@ -1,0 +1,333 @@
+name: Publish Container Images (GHCR)
+
+# Nesta primeira entrega institucional, a publicação no GHCR é estritamente manual
+# via workflow_dispatch, evitando publicações automáticas antes de confirmar a CI
+# e as permissões de Packages na organização SafeDataAI-Research.
+on:
+  workflow_dispatch:
+    inputs:
+      python_extras:
+        description: "Perfil da imagem API: 'api' (padrão leve) ou 'api,ctgan' (imagem separada -ctgan)"
+        required: false
+        default: "api"
+        type: choice
+        options:
+          - "api"
+          - "api,ctgan"
+      release_tag:
+        description: "Tag de versão opcional (ex.: v0.2.0; deixe vazio para publicar apenas sha-<commit completo>)"
+        required: false
+        default: ""
+        type: string
+
+# Permissão mínima no nível do workflow; `packages: write` é concedido apenas no job publish.
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-ghcr-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  API_IMAGE_BASE: ghcr.io/safedataai-research/synthetic-br-profiles-gan-api
+  API_CTGAN_IMAGE_BASE: ghcr.io/safedataai-research/synthetic-br-profiles-gan-api-ctgan
+  WEB_IMAGE_BASE: ghcr.io/safedataai-research/synthetic-br-profiles-gan-web
+
+jobs:
+  verify:
+    name: Gate 1 — Backend e Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validar formato da release_tag (quando informada)
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "Erro: release_tag deve seguir o padrão semver vX.Y.Z (ex.: v0.2.0)." >&2
+            exit 1
+          fi
+
+      - name: Configurar Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Validar backend e executar testes Python e API
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[api,test]"
+          python -m compileall -q src scripts
+          python -c "from synthetic_br_profiles_gan.api.settings import load_api_settings; s = load_api_settings('configs/api.yaml'); assert s.default_model == 'programmatic'"
+          python -m unittest discover -s tests -v
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Validar frontend (npm ci, typecheck, test, build, audit)
+        working-directory: frontend
+        env:
+          VITE_API_BASE_URL: ""
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
+          npm audit --audit-level=high
+
+  docker-smoke:
+    name: Gate 2 — Build Docker e Smoke Test da Stack
+    runs-on: ubuntu-latest
+    needs:
+      - verify
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validar sintaxe Docker Compose (local e HTTPS)
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.local.yml config -q
+          API_IMAGE_REF="ghcr.io/safedataai-research/synthetic-br-profiles-gan-api:sha-${GITHUB_SHA}" \
+          WEB_IMAGE_REF="ghcr.io/safedataai-research/synthetic-br-profiles-gan-web:sha-${GITHUB_SHA}" \
+          DOMAIN="exemplo.instituicao.br" \
+          ACME_EMAIL="infra@exemplo.instituicao.br" \
+            docker compose -f docker-compose.yml -f docker-compose.https.yml config -q
+
+      - name: Build local de validação da imagem API
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/api.Dockerfile
+          push: false
+          load: true
+          tags: safedataai-api:local
+          build-args: |
+            PYTHON_EXTRAS=${{ inputs.python_extras || 'api' }}
+          cache-from: type=gha,scope=api-${{ inputs.python_extras || 'api' }}
+          cache-to: type=gha,mode=max,scope=api-${{ inputs.python_extras || 'api' }}
+
+      - name: Build local de validação da imagem Web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/web.Dockerfile
+          push: false
+          load: true
+          tags: safedataai-web:local
+          build-args: |
+            VITE_API_BASE_URL=
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+      - name: Executar smoke test ponta a ponta na stack Docker
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-build
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null && curl -fsS http://127.0.0.1:8080/api/health >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          python3 - <<'PY'
+          import json, time, urllib.error, urllib.request, uuid
+
+          base = "http://127.0.0.1:8080"
+
+          for route in ["/", "/modelos", "/governanca"]:
+              with urllib.request.urlopen(f"{base}{route}", timeout=10) as r:
+                  assert r.status == 200, route
+                  assert "<!doctype html>" in r.read().decode("utf-8").lower(), route
+
+          with urllib.request.urlopen(f"{base}/api/health", timeout=10) as r:
+              assert r.status == 200
+              assert json.loads(r.read())["status"] == "ok"
+
+          session_id = str(uuid.uuid4())
+          wrong_session = str(uuid.uuid4())
+          req = urllib.request.Request(
+              f"{base}/api/generations",
+              data=json.dumps({
+                  "model": "programmatic",
+                  "num_rows": 10,
+                  "output_format": "csv",
+                  "seed": 41,
+                  "column_preset": "minimo",
+              }).encode("utf-8"),
+              headers={"Content-Type": "application/json", "X-UI-Session-ID": session_id},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as r:
+              assert r.status == 202
+              gen_id = json.loads(r.read())["generation_id"]
+
+          payload = None
+          for _ in range(30):
+              with urllib.request.urlopen(
+                  urllib.request.Request(f"{base}/api/generations/{gen_id}", headers={"X-UI-Session-ID": session_id}),
+                  timeout=10,
+              ) as r:
+                  payload = json.loads(r.read())
+                  if payload["status"] in {"completed", "failed"}:
+                      break
+              time.sleep(0.5)
+          assert payload and payload["status"] == "completed", payload
+
+          for ep in ["preview", "manifest", "download/dataset", "download/manifest"]:
+              with urllib.request.urlopen(
+                  urllib.request.Request(f"{base}/api/generations/{gen_id}/{ep}", headers={"X-UI-Session-ID": session_id}),
+                  timeout=15,
+              ) as r:
+                  assert r.status == 200 and len(r.read()) > 0, ep
+
+          try:
+              urllib.request.urlopen(
+                  urllib.request.Request(f"{base}/api/generations/{gen_id}/download/dataset", headers={"X-UI-Session-ID": wrong_session}),
+                  timeout=10,
+              )
+              raise AssertionError("Download com sessão incorreta deveria falhar com 404")
+          except urllib.error.HTTPError as exc:
+              assert exc.code == 404, exc.code
+
+          print("Smoke test pré-publicação concluído com sucesso.")
+          PY
+
+      - name: Encerrar stack de validação
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml down -v
+
+  publish:
+    name: Publicação no GHCR
+    runs-on: ubuntu-latest
+    needs:
+      - verify
+      - docker-smoke
+    # Garantia explícita: somente publicação manual autorizada; nunca a partir de PRs.
+    if: github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Definir nomes de imagem e tags inequívocas (SHA completo + versão opcional)
+        id: target
+        env:
+          PYTHON_EXTRAS: ${{ inputs.python_extras || 'api' }}
+          RELEASE_TAG: ${{ inputs.release_tag || '' }}
+        run: |
+          if [ "$PYTHON_EXTRAS" = "api,ctgan" ]; then
+            API_REPO="${API_CTGAN_IMAGE_BASE}"
+          else
+            API_REPO="${API_IMAGE_BASE}"
+          fi
+          SHA_TAG="sha-${GITHUB_SHA}"
+
+          {
+            echo "api_repo=${API_REPO}"
+            echo "web_repo=${WEB_IMAGE_BASE}"
+            echo "sha_tag=${SHA_TAG}"
+            echo "api_tags<<EOF"
+            echo "${API_REPO}:${SHA_TAG}"
+            if [ -n "$RELEASE_TAG" ]; then
+              echo "${API_REPO}:${RELEASE_TAG}"
+            fi
+            echo "EOF"
+            echo "web_tags<<EOF"
+            echo "${WEB_IMAGE_BASE}:${SHA_TAG}"
+            if [ -n "$RELEASE_TAG" ]; then
+              echo "${WEB_IMAGE_BASE}:${RELEASE_TAG}"
+            fi
+            echo "EOF"
+            echo "version=${RELEASE_TAG:-$SHA_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Autenticar no GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build e push da imagem API no GHCR
+        id: push_api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/api.Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.target.outputs.api_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/SafeDataAI-Research/synthetic-br-profiles-gan
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.target.outputs.version }}
+            org.opencontainers.image.description=SafeDataAI FastAPI backend (extras=${{ inputs.python_extras || 'api' }})
+          build-args: |
+            PYTHON_EXTRAS=${{ inputs.python_extras || 'api' }}
+            APP_VERSION=${{ steps.target.outputs.version }}
+          cache-from: type=gha,scope=api-${{ inputs.python_extras || 'api' }}
+          cache-to: type=gha,mode=max,scope=api-${{ inputs.python_extras || 'api' }}
+
+      - name: Build e push da imagem Web no GHCR
+        id: push_web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/web.Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.target.outputs.web_tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/SafeDataAI-Research/synthetic-br-profiles-gan
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.target.outputs.version }}
+            org.opencontainers.image.description=SafeDataAI React + Nginx frontend (synthetic-br-profiles-gan)
+          build-args: |
+            VITE_API_BASE_URL=
+            APP_VERSION=${{ steps.target.outputs.version }}
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+      - name: Registrar referências por digest SHA-256 no resumo do workflow
+        run: |
+          {
+            echo "## Imagens Publicadas no GHCR (Referências por Digest SHA-256)"
+            echo ""
+            echo "Perfil Python publicado: \`${{ inputs.python_extras || 'api' }}\`"
+            echo ""
+            echo "| Serviço | Referência imutável por digest (recomendada para .env na VM) |"
+            echo "| --- | --- |"
+            echo "| API | \`${{ steps.target.outputs.api_repo }}@${{ steps.push_api.outputs.digest }}\` |"
+            echo "| Web | \`${{ steps.target.outputs.web_repo }}@${{ steps.push_web.outputs.digest }}\` |"
+            echo ""
+            echo "### Trecho pronto para \`.env\` (fixado por digest)"
+            echo '```dotenv'
+            echo "API_IMAGE_REF=${{ steps.target.outputs.api_repo }}@${{ steps.push_api.outputs.digest }}"
+            echo "WEB_IMAGE_REF=${{ steps.target.outputs.web_repo }}@${{ steps.push_web.outputs.digest }}"
+            echo '```'
+            echo ""
+            echo "### Tags de referência aplicadas"
+            echo '```text'
+            echo "${{ steps.target.outputs.api_tags }}"
+            echo "${{ steps.target.outputs.web_tags }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

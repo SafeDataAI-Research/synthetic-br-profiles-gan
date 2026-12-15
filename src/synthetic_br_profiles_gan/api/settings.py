@@ -38,11 +38,16 @@ class ApiSettings:
     approved_model_artifacts: dict[str, tuple[str, ...]] = field(default_factory=lambda: {"ctgan": (), "simple_gan": ()})
     cors_origins: tuple[str, ...] = DEFAULT_CORS_ORIGINS
     max_workers: int = 1
+    max_pending_jobs: int = 8
+    generation_rate_limit_per_minute: int = 30
+    max_request_body_bytes: int = 65536
+    enable_docs: bool = True
 
 
-def load_api_settings(path: str | Path = "configs/api.yaml") -> ApiSettings:
-    """Carrega a configuração operacional da API."""
-    config_path = Path(path)
+def load_api_settings(path: str | Path | None = None) -> ApiSettings:
+    """Carrega a configuração operacional da API com sobrescritas seguras por ambiente."""
+    resolved_path = path if path is not None else os.getenv("SYNTHETIC_BR_PROFILES_GAN_API_CONFIG", "configs/api.yaml")
+    config_path = Path(resolved_path)
     if config_path.exists():
         config = load_yaml_config(config_path)
     else:
@@ -55,14 +60,33 @@ def load_api_settings(path: str | Path = "configs/api.yaml") -> ApiSettings:
     model_artifacts = _mapping(config.get("model_artifacts", {}), "model_artifacts")
     approved = _mapping(model_artifacts.get("approved", {}), "model_artifacts.approved")
 
+    artifacts_root = Path(
+        os.getenv("SYNTHETIC_BR_PROFILES_GAN_ARTIFACTS_ROOT", str(application.get("artifacts_root", "artifacts")))
+    )
+    models_root = Path(
+        os.getenv("SYNTHETIC_BR_PROFILES_GAN_MODELS_ROOT", str(application.get("models_root", artifacts_root / "models")))
+    )
+    web_sessions_root = Path(
+        os.getenv(
+            "SYNTHETIC_BR_PROFILES_GAN_WEB_SESSIONS_ROOT",
+            str(application.get("web_sessions_root", application.get("sessions_root", artifacts_root / "web_sessions"))),
+        )
+    )
+    audit_events_path = Path(
+        os.getenv(
+            "SYNTHETIC_BR_PROFILES_GAN_AUDIT_EVENTS_PATH",
+            str(audit.get("events_path", artifacts_root / "web_audit" / "events.jsonl")),
+        )
+    )
+
     cors_origins = _cors_origins_from_environment()
     settings = ApiSettings(
         title=str(application.get("title", ApiSettings.title)),
         preview_rows=_positive_int(application.get("preview_rows", 20), "application.preview_rows"),
-        models_root=Path(str(application.get("models_root", "artifacts/models"))),
-        web_sessions_root=Path(str(application.get("web_sessions_root", application.get("sessions_root", "artifacts/web_sessions")))),
-        artifacts_root=Path(str(application.get("artifacts_root", "artifacts"))),
-        audit_events_path=Path(str(audit.get("events_path", "artifacts/web_audit/events.jsonl"))),
+        models_root=models_root,
+        web_sessions_root=web_sessions_root,
+        artifacts_root=artifacts_root,
+        audit_events_path=audit_events_path,
         default_rows=_positive_int(generation.get("default_rows", 1000), "generation.default_rows"),
         min_rows=_positive_int(generation.get("min_rows", 1), "generation.min_rows"),
         row_limits={
@@ -78,6 +102,22 @@ def load_api_settings(path: str | Path = "configs/api.yaml") -> ApiSettings:
             for model in ("ctgan", "simple_gan")
         },
         cors_origins=cors_origins,
+        max_pending_jobs=_positive_int(
+            os.getenv("SYNTHETIC_BR_PROFILES_GAN_MAX_PENDING_JOBS", str(ApiSettings.max_pending_jobs)),
+            "SYNTHETIC_BR_PROFILES_GAN_MAX_PENDING_JOBS",
+        ),
+        generation_rate_limit_per_minute=_non_negative_int(
+            os.getenv(
+                "SYNTHETIC_BR_PROFILES_GAN_GENERATION_RATE_LIMIT_PER_MINUTE",
+                str(ApiSettings.generation_rate_limit_per_minute),
+            ),
+            "SYNTHETIC_BR_PROFILES_GAN_GENERATION_RATE_LIMIT_PER_MINUTE",
+        ),
+        max_request_body_bytes=_positive_int(
+            os.getenv("SYNTHETIC_BR_PROFILES_GAN_MAX_REQUEST_BODY_BYTES", str(ApiSettings.max_request_body_bytes)),
+            "SYNTHETIC_BR_PROFILES_GAN_MAX_REQUEST_BODY_BYTES",
+        ),
+        enable_docs=_bool_env("SYNTHETIC_BR_PROFILES_GAN_ENABLE_DOCS", default=True),
     )
     _validate_settings(settings)
     return settings
@@ -103,6 +143,10 @@ def _validate_settings(settings: ApiSettings) -> None:
             raise ConfigurationError(f"generation.limits.{model} deve ser maior ou igual a generation.min_rows.")
     if not settings.cors_origins or "*" in settings.cors_origins:
         raise ConfigurationError("A API exige origens CORS explícitas.")
+    if settings.max_pending_jobs < 1:
+        raise ConfigurationError("max_pending_jobs deve ser maior que zero.")
+    if settings.max_request_body_bytes < 1024:
+        raise ConfigurationError("max_request_body_bytes deve ser pelo menos 1024 bytes.")
 
 
 def _mapping(value: Any, context: str) -> dict[str, Any]:
@@ -131,3 +175,15 @@ def _non_negative_int(value: Any, context: str) -> int:
     if parsed < 0:
         raise ConfigurationError(f"{context} deve ser não negativo.")
     return parsed
+
+
+def _bool_env(name: str, *, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"{name} deve ser um valor booleano (true/false).")

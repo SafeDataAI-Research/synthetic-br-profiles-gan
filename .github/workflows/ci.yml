@@ -8,27 +8,216 @@ on:
     branches:
       - main
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
+permissions:
+  contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend Python & FastAPI
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Configurar Python
+      - name: Configurar Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: pyproject.toml
 
-      - name: Instalar projeto
+      - name: Instalar projeto e dependências da API
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
+          pip install -e ".[api,test]"
 
-      - name: Verificar compilação
-        run: python -m compileall -q src
+      - name: Verificar compilação e importações
+        run: |
+          python -m compileall -q src scripts
+          python -c "import synthetic_br_profiles_gan.api.app as app_mod; assert app_mod.app is not None"
 
-      - name: Executar testes
-        run: python -m unittest discover -s tests
+      - name: Validar configuração operacional configs/api.yaml
+        run: |
+          python -c "from synthetic_br_profiles_gan.api.settings import load_api_settings; s = load_api_settings('configs/api.yaml'); assert s.default_model == 'programmatic'"
+
+      - name: Executar suíte completa de testes Python e API
+        run: python -m unittest discover -s tests -v
+
+  frontend:
+    name: Frontend React + TypeScript + Vite
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Instalar dependências reproduzíveis
+        run: npm ci
+
+      - name: Verificar tipos TypeScript
+        run: npm run typecheck
+
+      - name: Executar testes automatizados
+        run: npm run test
+
+      - name: Validar build de produção (mesma origem)
+        env:
+          VITE_API_BASE_URL: ""
+        run: npm run build
+
+      - name: Auditar vulnerabilidades (nível high/critical bloqueante)
+        run: npm audit --audit-level=high
+
+  docker-smoke:
+    name: Docker Build & Smoke Test da Stack
+    runs-on: ubuntu-latest
+    needs:
+      - backend
+      - frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validar sintaxe dos arquivos Docker Compose
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.local.yml config -q
+          API_IMAGE_REF="ghcr.io/safedataai-research/synthetic-br-profiles-gan-api:sha-${GITHUB_SHA}" \
+          WEB_IMAGE_REF="ghcr.io/safedataai-research/synthetic-br-profiles-gan-web:sha-${GITHUB_SHA}" \
+          DOMAIN="exemplo.instituicao.br" \
+          ACME_EMAIL="infra@exemplo.instituicao.br" \
+            docker compose -f docker-compose.yml -f docker-compose.https.yml config -q
+
+      - name: Build da imagem backend (API)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/api.Dockerfile
+          push: false
+          load: true
+          tags: safedataai-api:local
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build da imagem frontend (Web)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/web.Dockerfile
+          push: false
+          load: true
+          tags: safedataai-web:local
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,mode=max,scope=web
+
+      - name: Iniciar stack local e executar smoke tests ponta a ponta
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --no-build
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/healthz >/dev/null && curl -fsS http://127.0.0.1:8080/api/health >/dev/null; then
+              break
+            fi
+            sleep 2
+          done
+
+          python3 - <<'PY'
+          import json, time, urllib.error, urllib.request, uuid
+
+          base = "http://127.0.0.1:8080"
+
+          # 1. Rotas SPA e favicon
+          for route in ["/", "/modelos", "/governanca"]:
+              with urllib.request.urlopen(f"{base}{route}", timeout=10) as r:
+                  assert r.status == 200, route
+                  body = r.read().decode("utf-8")
+                  assert "<!doctype html>" in body.lower(), route
+          with urllib.request.urlopen(f"{base}/brand/favicon.svg", timeout=10) as r:
+              assert r.status == 200
+              assert "S Modular" in r.read().decode("utf-8")
+
+          # 2. Health via proxy /api/*
+          with urllib.request.urlopen(f"{base}/api/health", timeout=10) as r:
+              assert r.status == 200
+              health = json.loads(r.read())
+              assert health["status"] == "ok"
+              assert health["models"]["programmatic"]["available"] is True
+
+          # 3. Geração programática assíncrona + isolamento de sessão
+          session_id = str(uuid.uuid4())
+          wrong_session = str(uuid.uuid4())
+          payload = json.dumps({
+              "model": "programmatic",
+              "num_rows": 10,
+              "output_format": "csv",
+              "seed": 41,
+              "column_preset": "minimo",
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              f"{base}/api/generations",
+              data=payload,
+              headers={"Content-Type": "application/json", "X-UI-Session-ID": session_id},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=15) as r:
+              assert r.status == 202
+              gen_id = json.loads(r.read())["generation_id"]
+
+          status_payload = None
+          for _ in range(30):
+              sreq = urllib.request.Request(
+                  f"{base}/api/generations/{gen_id}",
+                  headers={"X-UI-Session-ID": session_id},
+              )
+              with urllib.request.urlopen(sreq, timeout=10) as r:
+                  status_payload = json.loads(r.read())
+                  if status_payload["status"] in {"completed", "failed"}:
+                      break
+              time.sleep(0.5)
+          assert status_payload and status_payload["status"] == "completed", status_payload
+
+          for endpoint in ["preview", "manifest", "download/dataset", "download/manifest"]:
+              ereq = urllib.request.Request(
+                  f"{base}/api/generations/{gen_id}/{endpoint}",
+                  headers={"X-UI-Session-ID": session_id},
+              )
+              with urllib.request.urlopen(ereq, timeout=15) as r:
+                  assert r.status == 200, endpoint
+                  assert len(r.read()) > 0, endpoint
+
+          # 4. Sessão diferente deve receber 404
+          wreq = urllib.request.Request(
+              f"{base}/api/generations/{gen_id}/download/dataset",
+              headers={"X-UI-Session-ID": wrong_session},
+          )
+          try:
+              urllib.request.urlopen(wreq, timeout=10)
+              raise AssertionError("Download com sessão incorreta deveria falhar com 404")
+          except urllib.error.HTTPError as exc:
+              assert exc.code == 404, exc.code
+
+          print("Smoke test ponta a ponta concluído com sucesso.")
+          PY
+
+      - name: Coletar logs em caso de falha
+        if: failure()
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml logs --tail=100
+
+      - name: Encerrar stack local
+        if: always()
+        run: docker compose -f docker-compose.yml -f docker-compose.local.yml down -v

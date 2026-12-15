@@ -1,0 +1,39 @@
+# Override para implantação institucional com HTTPS automático via Caddy
+# Uso:
+#   docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+# Requer DOMAIN e ACME_EMAIL definidos no arquivo .env e portas 80/443 liberadas.
+
+services:
+  api:
+    image: "${API_IMAGE_REF:?Defina API_IMAGE_REF no .env preferencialmente com digest @sha256:... ou tag :sha-<commit>}"
+
+  web:
+    image: "${WEB_IMAGE_REF:?Defina WEB_IMAGE_REF no .env preferencialmente com digest @sha256:... ou tag :sha-<commit>}"
+
+  caddy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DOMAIN: "${DOMAIN:?Defina DOMAIN no .env (ex. dados-sinteticos.instituicao.edu.br)}"
+      ACME_EMAIL: "${ACME_EMAIL:?Defina ACME_EMAIL no .env para certificados TLS}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    cpus: ${PROXY_CPU_LIMIT:-0.5}
+    mem_limit: ${PROXY_MEM_LIMIT:-256m}
+    networks:
+      - safedata_internal
+
+volumes:
+  caddy_data:
+  caddy_config:

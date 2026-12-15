@@ -63,6 +63,10 @@ class GenerationJob:
     error: dict[str, str] | None = None
 
 
+class GenerationCapacityError(PipelineError):
+    """Indica que a fila em memória atingiu o limite de gerações simultâneas/pendentes."""
+
+
 class GenerationJobManager:
     """Executor em memória para jobs curtos de geração da interface web."""
 
@@ -121,6 +125,11 @@ class GenerationJobManager:
             exported_columns=tuple(resolved_selection.exported_columns),
         )
         with self._lock:
+            pending_count = sum(1 for item in self._jobs.values() if item.status in {"queued", "running"})
+            if pending_count >= int(self.settings.max_pending_jobs):
+                raise GenerationCapacityError(
+                    "A fila temporária de geração atingiu o limite operacional. Aguarde a conclusão de uma execução em andamento."
+                )
             self._jobs[generation_id] = job
         self._executor.submit(self._run_job, job)
         return job

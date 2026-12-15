@@ -39,6 +39,7 @@ class ApiTest(unittest.TestCase):
         self.session_id = str(uuid4())
 
     def tearDown(self) -> None:
+        self.client.app.state.job_manager._executor.shutdown(wait=True)
         self.tmp.cleanup()
 
     def test_health_does_not_expose_local_paths(self) -> None:
@@ -268,6 +269,118 @@ class ApiTest(unittest.TestCase):
         self.assertIsNone(by_model["simple_gan"]["privacy"]["diversity_memorization"][6]["value"])
         dumped = json.dumps(payload, ensure_ascii=False).lower()
         self.assertNotIn(str(self.settings.artifacts_root).lower(), dumped)
+
+    def test_security_headers_and_no_store_on_generations(self) -> None:
+        health_response = self.client.get("/api/health")
+        self.assertEqual(health_response.status_code, 200)
+        self.assertEqual(health_response.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(health_response.headers.get("x-frame-options"), "DENY")
+        self.assertEqual(health_response.headers.get("referrer-policy"), "strict-origin-when-cross-origin")
+
+        with patch("synthetic_br_profiles_gan.api.jobs.run_generation", side_effect=_fake_run_generation):
+            gen_response = self.client.post(
+                "/api/generations",
+                headers={"X-UI-Session-ID": self.session_id},
+                json={"model": "programmatic", "num_rows": 2, "output_format": "csv", "seed": 41},
+            )
+        self.assertEqual(gen_response.status_code, 202)
+        self.assertEqual(gen_response.headers.get("cache-control"), "no-store")
+
+    def test_docs_can_be_disabled_via_settings(self) -> None:
+        locked_settings = ApiSettings(
+            models_root=self.settings.models_root,
+            web_sessions_root=self.settings.web_sessions_root,
+            artifacts_root=self.settings.artifacts_root,
+            audit_events_path=self.settings.audit_events_path,
+            cors_origins=("http://localhost:8080",),
+            enable_docs=False,
+        )
+        locked_client = TestClient(create_app(settings=locked_settings))
+        self.assertEqual(locked_client.get("/api/docs").status_code, 404)
+        self.assertEqual(locked_client.get("/api/openapi.json").status_code, 404)
+        self.assertEqual(locked_client.get("/api/health").status_code, 200)
+
+    def test_generation_rate_limit_and_payload_size_protection(self) -> None:
+        limited_settings = ApiSettings(
+            models_root=self.settings.models_root,
+            web_sessions_root=self.settings.web_sessions_root,
+            artifacts_root=self.settings.artifacts_root,
+            audit_events_path=self.settings.audit_events_path,
+            cors_origins=("http://localhost:8080",),
+            generation_rate_limit_per_minute=2,
+            max_request_body_bytes=2048,
+        )
+        limited_app = create_app(settings=limited_settings)
+        limited_client = TestClient(limited_app)
+
+        oversized = limited_client.post(
+            "/api/generations",
+            headers={"X-UI-Session-ID": self.session_id, "Content-Length": "4096"},
+            content=b"x" * 4096,
+        )
+        self.assertEqual(oversized.status_code, 413)
+
+        try:
+            with patch("synthetic_br_profiles_gan.api.jobs.run_generation", side_effect=_fake_run_generation):
+                first = limited_client.post(
+                    "/api/generations",
+                    headers={"X-UI-Session-ID": self.session_id},
+                    json={"model": "programmatic", "num_rows": 2, "output_format": "csv", "seed": 41},
+                )
+                second = limited_client.post(
+                    "/api/generations",
+                    headers={"X-UI-Session-ID": self.session_id},
+                    json={"model": "programmatic", "num_rows": 2, "output_format": "csv", "seed": 42},
+                )
+                third = limited_client.post(
+                    "/api/generations",
+                    headers={"X-UI-Session-ID": self.session_id},
+                    json={"model": "programmatic", "num_rows": 2, "output_format": "csv", "seed": 43},
+                )
+            self.assertEqual(first.status_code, 202)
+            self.assertEqual(second.status_code, 202)
+            self.assertEqual(third.status_code, 429)
+            self.assertTrue(third.headers.get("retry-after"))
+        finally:
+            limited_app.state.job_manager._executor.shutdown(wait=True)
+
+    def test_cleanup_web_sessions_removes_only_expired_directories(self) -> None:
+        import os
+        import sys
+        import importlib.util
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "cleanup_web_sessions.py"
+        spec = importlib.util.spec_from_file_location("cleanup_web_sessions", script_path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+
+        sessions_root = self.settings.web_sessions_root
+        old_dir = sessions_root / "session-old"
+        fresh_dir = sessions_root / "session-fresh"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        fresh_dir.mkdir(parents=True, exist_ok=True)
+        old_file = old_dir / "dataset.csv"
+        fresh_file = fresh_dir / "dataset.csv"
+        old_file.write_text("Nome\nAna\n", encoding="utf-8")
+        fresh_file.write_text("Nome\nBruno\n", encoding="utf-8")
+
+        now = time.time()
+        expired_ts = now - (48 * 3600)
+        os.utime(old_file, (expired_ts, expired_ts))
+        os.utime(old_dir, (expired_ts, expired_ts))
+
+        dry_summary = module.cleanup_expired_sessions(sessions_root, max_age_hours=24, dry_run=True, now_timestamp=now)
+        self.assertEqual(dry_summary.removed, 1)
+        self.assertEqual(dry_summary.preserved, 1)
+        self.assertTrue(old_dir.exists())
+
+        real_summary = module.cleanup_expired_sessions(sessions_root, max_age_hours=24, dry_run=False, now_timestamp=now)
+        self.assertEqual(real_summary.removed, 1)
+        self.assertEqual(real_summary.preserved, 1)
+        self.assertFalse(old_dir.exists())
+        self.assertTrue(fresh_dir.exists())
 
     def _wait_for_completion(self, generation_id: str) -> dict[str, object]:
         for _ in range(30):

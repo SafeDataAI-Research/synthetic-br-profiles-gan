@@ -1,0 +1,23 @@
+# Override para homologação local via HTTP (sem exigir domínio ou certificado TLS)
+# Uso:
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+
+services:
+  api:
+    image: safedataai-api:local
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+      args:
+        PYTHON_EXTRAS: ${PYTHON_EXTRAS:-api}
+    environment:
+      SYNTHETIC_BR_PROFILES_GAN_CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}
+      SYNTHETIC_BR_PROFILES_GAN_ENABLE_DOCS: ${ENABLE_API_DOCS:-true}
+
+  web:
+    image: safedataai-web:local
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    ports:
+      - "${HTTP_BIND_IP:-127.0.0.1}:${HTTP_PORT:-8080}:8080"
